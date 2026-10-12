@@ -1,6 +1,7 @@
 #include"matrices_mem.h"
 #include<omp.h>
 #include<algorithm>
+#include<cstdlib>
 
 //compute the quotient comodule. Parallelized across the surviving
 //generators (inverse_ind): the per-generator work (quot->maps_to(...))
@@ -54,74 +55,100 @@ void Hopf_Algebroid<ring,algebroid>::quotient(const CoModule<algebroid,degree_ty
 	quot_mem.construct(quot);
 	mat_timer.reset();
 
-	//serially gather each generator's coaction (hazard noted above); this
-	//also hands us term counts for LPT load-balancing below for free
+	//The generators are processed in chunks, so that only one chunk's
+	//coaction rows and result rows are in memory at a time (holding all
+	//of both at once is what set the peak memory of a resolution stage).
+	//Chunk size is QUOTIENT_CHUNK generators (default 1000; 0 = a single
+	//chunk). The rows are still written in index order, so the output is
+	//identical to the unchunked computation. Writing into
+	//result.coaction_matrix before all rows are gathered is safe because
+	//the cofree comodule X's coaction depends only on the delta table,
+	//never on the matrix being overwritten.
+	size_t chunk = row_chunk_size("QUOTIENT_CHUNK", n);
+
+	result.coaction_matrix->clear();
+	result.coaction_matrix->set_rank(n);
+
 	std::cout << "computing the coactions...\n" << std::flush;
-	std::vector<vectors<matrix_index,algebroid>> coas(n);
-	std::vector<size_t> term_count(n);
-	{
-		DiagTimer _dt("gather_coaction");
-		for(unsigned i=0; i<n; ++i){
-			coas[i] = X->coaction(inverse_ind[i]);
-			term_count[i] = coas[i].size();
+	for(size_t lo = 0; lo < n; lo += chunk){
+		size_t hi = std::min((size_t)n, lo + chunk);
+		size_t m = hi - lo;
+
+		//serially gather each generator's coaction (hazard noted above); this
+		//also hands us term counts for LPT load-balancing below for free
+		std::vector<vectors<matrix_index,algebroid>> coas(m);
+		std::vector<size_t> term_count(m);
+		{
+			DiagTimer _dt("gather_coaction");
+			for(size_t k=0; k<m; ++k){
+				coas[k] = X->coaction(inverse_ind[lo+k]);
+				term_count[k] = coas[k].size();
+			}
 		}
-	}
 
-	//LPT partition: sort indices descending by coaction term count (a
-	//direct proxy for maps_to's per-generator cost), greedily assign to
-	//the currently lightest thread. This sort+assign runs once per
-	//resolvor_modeled call over `n` surviving generators, not once per
-	//coaction term -- see NOTES.md's "quotient()'s LPT load-balancing"
-	//entry for why that's not the earlier row-level-OpenMP mistake.
-	int nthreads = std::max(1, std::min(omp_get_max_threads(), std::max((int)n,1)));
-	std::vector<int> order(n);
-	for(unsigned i=0; i<n; ++i) order[i]=i;
-	std::sort(order.begin(), order.end(), [&](int a, int b){
-		return term_count[a] > term_count[b]; });
-	std::vector<std::vector<int>> assign(nthreads);
-	std::vector<size_t> load(nthreads, 0);
-	for(int idx : order){
-		int t = (int)(std::min_element(load.begin(), load.end()) - load.begin());
-		assign[t].push_back(idx);
-		load[t] += term_count[idx];
-	}
-
-	//parallel compute: each slot's generators are written by exactly one
-	//thread into `results`, indexed by position within inverse_ind -- no
-	//shared mutation races
-	std::vector<vectors<matrix_index,algebroid>> results(n);
-	auto par_timer = std::unique_ptr<DiagTimer>(new DiagTimer("maps_to_parallel"));
-	#pragma omp parallel num_threads(nthreads)
-	{
-		int team = omp_get_num_threads();
-		int tid = omp_get_thread_num();
-		//num_threads is a request, not a guarantee -- the team can come back
-		//smaller than asked for (OMP_DYNAMIC, OMP_THREAD_LIMIT, or this
-		//region ending up nested inside another parallel region, which
-		//BPmain.cpp's omp_set_max_active_levels(1) collapses to a single
-		//thread). Indexing assign[] by thread id alone would then leave the
-		//slots belonging to threads that don't exist unprocessed, and their
-		//`results` entries default-constructed -- i.e. silently writing zero
-		//coaction rows into the resolution, with no error. Striding over the
-		//slots covers every one of them with whatever team we actually got;
-		//when team==nthreads this reduces to s==tid, i.e. the
-		//one-slot-per-thread assignment, unchanged. See SS.h::make_table,
-		//which has the same partition and the same guard.
-		for(int s = tid; s < nthreads; s += team)
-		for(int i : assign[s]){
-			//throttled -- see matrices_mem/4.h::gaussian
-			if(i % 500 == 0)
-				std::cout << "\r" << i << "/" << n << std::flush;
-			results[i] = quot_mem.maps_to(coas[i], right_mult, adop);
+		//LPT partition: sort indices descending by coaction term count (a
+		//direct proxy for maps_to's per-generator cost), greedily assign to
+		//the currently lightest thread. This sort+assign runs once per
+		//chunk, not once per coaction term -- see NOTES.md's "quotient()'s
+		//LPT load-balancing" entry for why that's not the earlier
+		//row-level-OpenMP mistake.
+		int nthreads = std::max(1, std::min(omp_get_max_threads(), std::max((int)m,1)));
+		std::vector<int> order(m);
+		for(size_t k=0; k<m; ++k) order[k]=k;
+		std::sort(order.begin(), order.end(), [&](int a, int b){
+			return term_count[a] > term_count[b]; });
+		std::vector<std::vector<int>> assign(nthreads);
+		std::vector<size_t> load(nthreads, 0);
+		for(int idx : order){
+			int t = (int)(std::min_element(load.begin(), load.end()) - load.begin());
+			assign[t].push_back(idx);
+			load[t] += term_count[idx];
 		}
-	}
 
-	par_timer.reset();
-	//serial writeback (hazard 2 above)
-	DiagTimer _wt("writeback");
-	std::function<vectors<matrix_index,algebroid>(int)> rows = [&results](int i){
-		return results[i]; };
-	result.coaction_matrix->construct((int)n, rows);
+		//parallel compute: each slot's generators are written by exactly one
+		//thread into `results`, indexed by position within the chunk -- no
+		//shared mutation races
+		std::vector<vectors<matrix_index,algebroid>> results(m);
+		auto par_timer = std::unique_ptr<DiagTimer>(new DiagTimer("maps_to_parallel"));
+		#pragma omp parallel num_threads(nthreads)
+		{
+			int team = omp_get_num_threads();
+			int tid = omp_get_thread_num();
+			//num_threads is a request, not a guarantee -- the team can come back
+			//smaller than asked for (OMP_DYNAMIC, OMP_THREAD_LIMIT, or this
+			//region ending up nested inside another parallel region, which
+			//BPmain.cpp's omp_set_max_active_levels(1) collapses to a single
+			//thread). Indexing assign[] by thread id alone would then leave the
+			//slots belonging to threads that don't exist unprocessed, and their
+			//`results` entries default-constructed -- i.e. silently writing zero
+			//coaction rows into the resolution, with no error. Striding over the
+			//slots covers every one of them with whatever team we actually got;
+			//when team==nthreads this reduces to s==tid, i.e. the
+			//one-slot-per-thread assignment, unchanged. See SS.h::make_table,
+			//which has the same partition and the same guard.
+			for(int s = tid; s < nthreads; s += team)
+			for(int k : assign[s]){
+				//throttled -- see matrices_mem/4.h::gaussian
+				if((lo+k) % 500 == 0)
+					std::cout << "\r" << (lo+k) << "/" << n << std::flush;
+				results[k] = quot_mem.maps_to(coas[k], right_mult, adop);
+				//this row is finished with: give its memory back now rather
+				//than when the whole chunk ends
+				coas[k] = vectors<matrix_index,algebroid>();
+			}
+		}
+		par_timer.reset();
+
+		//serial writeback in index order (hazard 2 above)
+		DiagTimer _wt("writeback");
+		for(size_t k=0; k<m; ++k){
+			result.coaction_matrix->insert((matrix_index)(lo+k), results[k]);
+			results[k] = vectors<matrix_index,algebroid>();
+		}
+		//free the chunk's memory before the next chunk
+		coas = std::vector<vectors<matrix_index,algebroid>>();
+		results = std::vector<vectors<matrix_index,algebroid>>();
+	}
 }
 
 //compute the quotient comodule

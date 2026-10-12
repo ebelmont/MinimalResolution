@@ -25,6 +25,11 @@ cofree_comodule<algebroid,degree_type> Hopf_Algebroid<ring,algebroid>::resolvor_
 		gs.push_back(std::make_pair((matrix_index) i, (matrix_index) inj_ind[i]));
 	sort_deg(gs,X.base_module.degree);
 	prep_timer.reset();
+
+	//inj is only needed to build indj above. Write it out now (the maps file
+	//holds inj, then the quotient map) and free it, so that it is not in
+	//memory alongside indj during the Gaussian elimination.
+	{ DiagTimer _dt("save_inj"); inj->save(maps_file); inj->clear(); }
 	
 	//Gaussian ellimiation
 	std::cout << "Gausings...\n" << std::flush;
@@ -100,7 +105,7 @@ void Hopf_Algebroid<ring,algebroid>::pre_resolution_modeled( comodule_generic<al
 		std::fstream gens_file(filename_generators + std::to_string(i), std::ios::out | std::fstream::binary);
 
 		//save the quotient to the new comodule
-		inj->save(maps_file);
+		//(inj was already written to the maps file by resolvor_modeled)
 		qut->save(maps_file);
 		//save generators
 		F.save(gens_file);

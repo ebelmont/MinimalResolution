@@ -124,39 +124,55 @@ cofree_comodule<algebroid,degree_type> Hopf_Algebroid<ring,algebroid>::embed2cof
 
 	//construct the new map -- likely the largest loop bound in the whole
 	//resolve() pipeline (X->rank() iterations). Parallelized in two
-	//stages: (1) gather X->coaction(i) for all i serially first, since
+	//stages: (1) gather X->coaction(i) serially first (a chunk at a time), since
 	//X->coaction can bottom out in a matrix_file-backed table with shared
 	//stream state (e.g. BP_Op::delta -> delta_table) -- racing that would
 	//serialize on its internal lock at best, corrupt at worst; see
 	//hopf_algebroid/10.h's quotient comment for the reference hazard
 	//analysis this mirrors. (2) run the pure per-row math
-	//(adjoint_from_coaction) in parallel via matrix<ring>::construct_parallel,
+	//(adjoint_from_coaction) in parallel,
 	//with any conversion table it needs (e.g. BP_Op's R2L_table, also
 	//possibly matrix_file-backed) materialized for the duration via
 	//with_materialized_conversion_tables.
 	sum_timer.reset();
 	int n = X->rank();
-	std::vector<vectors<matrix_index,algebroid>> coas(n);
-	{
-		DiagTimer _dt("gather_coaction");
-		for(int i=0; i<n; ++i){
-			if(i % 500 == 0)
-				std::cout << "\r" << i << "/" << n << std::flush;
-			coas[i] = X->coaction(i);
-		}
-	}
-
+	//The rows are processed in chunks (EMBED_CHUNK rows, default 1000; 0 = a
+	//single chunk), so that only one chunk's coaction rows are in memory
+	//alongside the matrix being built, rather than all n of them. Rows are
+	//inserted in index order, so the result is identical to the unchunked
+	//computation.
+	size_t chunk = row_chunk_size("EMBED_CHUNK", n);
+	inj->clear();
+	inj->set_rank(n);
 	std::vector<int> const& gvec = *gens;
 	std::vector<uint32_t> const& pos = res.position_of_gens;
-	std::function<vectors<matrix_index,ring>(int)> map_rows = [this,&gvec,&pos,&coas](int i){
-		return this->template adjoint_from_coaction<degree_type>(gvec, pos, coas[i], 0);
-	};
-	{
-		DiagTimer _dt("map_rows", std::max(1, omp_get_max_threads()));
-		with_materialized_conversion_tables([&](){
-			inj->construct_parallel(n, map_rows);
-		});
-	}
+	with_materialized_conversion_tables([&](){
+		for(size_t lo = 0; lo < (size_t)n; lo += chunk){
+			size_t hi = std::min((size_t)n, lo + chunk);
+			size_t m = hi - lo;
+			std::vector<vectors<matrix_index,algebroid>> coas(m);
+			{
+				DiagTimer _dt("gather_coaction");
+				for(size_t k=0; k<m; ++k){
+					if((lo+k) % 500 == 0)
+						std::cout << "\r" << (lo+k) << "/" << n << std::flush;
+					coas[k] = X->coaction(lo+k);
+				}
+			}
+			std::vector<vectors<matrix_index,ring>> rows(m);
+			{
+				DiagTimer _dt("map_rows", std::max(1, omp_get_max_threads()));
+				#pragma omp parallel for schedule(dynamic)
+				for(int k=0; k<(int)m; ++k){
+					rows[k] = this->template adjoint_from_coaction<degree_type>(gvec, pos, coas[k], 0);
+					//finished with this coaction row
+					coas[k] = vectors<matrix_index,algebroid>();
+				}
+			}
+			for(size_t k=0; k<m; ++k)
+				inj->insert((matrix_index)(lo+k), rows[k]);
+		}
+	});
 	
 	return res;
 }
