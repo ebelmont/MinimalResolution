@@ -167,6 +167,11 @@ void BPInit::make_algNov(){
 	auto et2 = multp.three_extension(resolution_length,Complex,AANtables,pric);
 	std::fstream a0f(director + "AANSS_a0.txt", std::ios::out);
 	a0f << multp.output_multiplication_table(et2,0,pric);
+
+	//the tables are saved in AANSS_table_binary; later steps reload them
+	//when needed, so don't keep them in memory (about as large as all the
+	//Bockstein tables to come)
+	AANtables.release();
 }
 
 //make Bockstein table
@@ -186,7 +191,9 @@ void BPInit::make_Boc(){
 
 	{
 		DiagTimer _dt("Bname2Anames");
-		auto ba = Btables.Bname2Anames(resolution_length, AANtables, pric);
+		//the algebraic Novikov tables are read back from their file one
+		//homological degree at a time
+		auto ba = Btables.Bname2Anames(resolution_length, director + "AANSS_table_binary", Complex, pric);
 		std::fstream b2a(director + "B2A_table.txt", std::ios::out);
 		b2a << multp.output_multiplication_table(ba,0,pric);
 	}
@@ -195,6 +202,9 @@ void BPInit::make_Boc(){
 	auto et2 = multp.three_extension(resolution_length,Complex,Btables,pric);
 	std::fstream a0f(director + "BocSS_a0.txt", std::ios::out);
 	a0f << multp.output_multiplication_table1(et2,0,pric);
+
+	//saved in BocSS_table_binary; later steps reload them when needed
+	Btables.release();
 }
 
 //make the algebraic Novikov multiplication table by a given element in BPBP
@@ -204,9 +214,9 @@ void BPInit::mult_table(BPBP const &mul, int deg, string filename){
 	auto genst = BPComplex::get_generator(resolution_length, director + "gens");
 	//load the complex of primitives
 	Complex.load_matrix(resolution_length, director +"gens", director + "cpx");
-	//load the algebraic Novikov table
+	//load the algebraic Novikov table (the Bockstein tables are loaded
+	//after this one is finished with, so that only one set is in memory)
 	AANtables.load(director + "AANSS_table_binary");
-	Btables.load(director + "BocSS_table_binary");
 	load_timer.reset();
 	//make the multiplication table on BPBP
 	{ DiagTimer _dt("eta_R_multiplier"); multp.make_eta_R_multiplier(mul, &inj, deg); }
@@ -222,6 +232,8 @@ void BPInit::mult_table(BPBP const &mul, int deg, string filename){
 		std::fstream file(director + "AANSS_" + filename, std::ios::out);
 		file << multp.output_multiplication_table(multable, 1, pric);
 	}
+	AANtables.release();
+	{ DiagTimer _dt("load_Boc"); Btables.load(director + "BocSS_table_binary"); }
 	//compute the table for the multiplication on Bockstein spectral sequence.
 	//Limit 0 (inclusive, like every pric): name products through v0-power 0
 	//only, i.e. the action on the Bockstein E_1 = Ext(BP_*/3).
@@ -241,8 +253,7 @@ void BPInit::mult_theta(int resolution_length){
 	//load the complex of primitives
 	Complex.load_matrix(resolution_length, director +"gens", director + "cpx");
 
-	//load the algebraic Novikov table
-	AANtables.load(director + "AANSS_table_binary");
+	//load the Bockstein tables (the algebraic Novikov tables are not used here)
 	Btables.load(director + "BocSS_table_binary");
 	
 	load_timer.reset();

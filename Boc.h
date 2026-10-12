@@ -43,4 +43,9 @@ public:
 	
 	//transform Bockstein names into Algebraic Novikov names
 	std::vector<multiplication_table<cycle_name>> Bname2Anames(int resolution_length, algNov_tables&, int pric);
+	//the same, reading the algebraic Novikov tables one homological degree
+	//at a time from their saved file (algNov_tables::save) instead of
+	//needing them all in memory. Comp supplies the primitives each table
+	//refers to, as in algNov_tables::table_of_complex.
+	std::vector<multiplication_table<cycle_name>> Bname2Anames(int resolution_length, string aan_filename, BPComplex &Comp, int pric);
 };

@@ -109,6 +109,8 @@ public:
 	void load(std::iostream&);
 	void save(string);
 	void load(string);
+	//empty every table and free its memory (they can be reloaded from the saved file)
+	void release();
 };
     
   

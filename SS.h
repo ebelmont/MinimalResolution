@@ -254,6 +254,13 @@ public:
 		cycle_index.clear();
 		this->clear();
 	}
+
+	//clear the table and give its memory back (clearing() leaves the
+	//entry vector's capacity allocated)
+	void release(){
+		clearing();
+		std::vector<SS_entry<cycle_name, ring>>().swap(*this);
+	}
        
 	//output entry
 	virtual std::pair<std::pair<int,int>,string> output(SS_entry<cycle_name, ring>&, int)=0;

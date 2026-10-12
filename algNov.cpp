@@ -411,6 +411,12 @@ void algNov_tables::load(string filename){
 	load(fk);
 }
     
+//empty every table and free its memory
+void algNov_tables::release(){
+	for(auto tm:tables)
+		tm->release();
+}
+
 //set the data of tables
 void algNov_tables::set_table(std::vector<algNov_table>* tbs){
 	tables.resize(tbs->size());

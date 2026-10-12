@@ -98,6 +98,24 @@ std::vector<multiplication_table<cycle_name>> Boc_tables::Bname2Anames(int resol
 	return result;   
 }
 
+//the same, with the algebraic Novikov table of each homological degree read
+//from the file written by algNov_tables::save, one at a time. Each result
+//depends only on that degree's pair of tables, so only one algebraic
+//Novikov table is in memory at once.
+std::vector<multiplication_table<cycle_name>> Boc_tables::Bname2Anames(int resolution_length, string aan_filename, BPComplex &Comp, int pric){
+	std::vector<multiplication_table<cycle_name>> result;
+	std::fstream fk(aan_filename, std::ios::in | std::ios::binary);
+	for(int i=0; i<resolution_length; ++i){
+		algNov_table Atable;
+		//the primitives this table refers to (as in table_of_complex)
+		if(i>0) Atable.Ptag = &Comp.Prims[i-1];
+		Atable.Pcyc = &Comp.Prims[i];
+		Atable.SS_table<cycle_name,Z3>::load(fk);
+		result.push_back(Btables[i]->Bname2Aname(Atable, pric));
+	}
+	return result;
+}
+
 //constructor
 Boc_table::Boc_table() : SS_table(&algNov_table::BPoper->Z3Mod_opers){}
 
