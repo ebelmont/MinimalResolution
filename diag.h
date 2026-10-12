@@ -5,11 +5,12 @@
 //open around it, giving a path like
 //    resolve/s=12/resolvor_modeled/del_and_gaussian/gaussian
 //On entry it prints "DIAGBEGIN path=.. t=..", on exit one line
-//    DIAG path=.. wall=.. cpu=.. threads=.. util=.. rss_gb=.. peak_gb=.. t=..
+//    DIAG path=.. wall=.. cpu=.. threads=.. util=.. rss_gb=.. live_gb=.. peak_gb=.. t=..
 //to stderr. cpu is getrusage(RUSAGE_SELF) (all threads in this process),
 //threads defaults to omp_get_max_threads(), and util = cpu/(wall*threads),
 //so a fully serial step shows util ~ 1/threads. rss_gb is resident memory
-//at exit, peak_gb the process peak so far, t seconds since the first timer.
+//at exit, live_gb the memory actually allocated (see Diag::live_gb), peak_gb
+//the process peak so far, t seconds since the first timer.
 //scripts/diag_summary.py aggregates these lines into a tree.
 #pragma once
 #include <chrono>
@@ -22,10 +23,30 @@
 #include <vector>
 #include <omp.h>
 
+#include <cstddef>
+#ifdef DIAG_LIVE_MEM
+#include <dlfcn.h>
+#endif
+
 struct Diag {
 	static bool enabled(){
 		static bool e = std::getenv("DIAG_TIMING") != nullptr;
 		return e;
+	}
+	//live data (tcmalloc's allocated bytes), as opposed to rss; -1 if unavailable
+	//Bytes the program currently has allocated (live data), as opposed to rss,
+	//which also counts memory the allocator has freed but kept. Only with
+	//tcmalloc preloaded and the program built with -DDIAG_LIVE_MEM -ldl; -1
+	//otherwise. (Looked up with dlsym: a plain weak declaration gets bound to
+	//null at link time even when tcmalloc is preloaded.)
+	static double live_gb(){
+#ifdef DIAG_LIVE_MEM
+		static int (*get)(const char*, size_t*) = (int(*)(const char*, size_t*))dlsym(RTLD_DEFAULT, "MallocExtension_GetNumericProperty");
+		size_t v = 0;
+		if(get && get("generic.current_allocated_bytes", &v))
+			return v / (1024.0*1024.0*1024.0);
+#endif
+		return -1;
 	}
 	static double cpu_seconds(){
 		struct rusage ru;
@@ -105,7 +126,7 @@ struct DiagTimer {
 		double util = wall>0 ? cpu/(wall*threads) : 0;
 		std::cerr << "DIAG path=" << path << " wall=" << wall << " cpu=" << cpu
 		          << " threads=" << threads << " util=" << util
-		          << " rss_gb=" << Diag::rss_gb() << " peak_gb=" << Diag::peak_rss_gb()
+		          << " rss_gb=" << Diag::rss_gb() << " live_gb=" << Diag::live_gb() << " peak_gb=" << Diag::peak_rss_gb()
 		          << " t=" << Diag::elapsed() << std::endl;
 		if(nested) Diag::stack().pop_back();
 	}
