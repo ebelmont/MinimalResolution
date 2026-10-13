@@ -396,7 +396,30 @@ def main():
                 src, target = line.rstrip("\n").split("\t->\t", 1)
                 yield src, parse_terms(target)
 
-    boc_a0div = invert(boc_a0_pairs(), exclude_for_boc_a0div)
+    # Union-find over the non-excluded names, linking every name to the targets of its a0
+    # relation. Used only by the linear-algebra fallback in delta() below: each connected
+    # component is a finite, self-contained a0-module in which a division can be solved exactly.
+    _uf = {}
+
+    def _uf_find(x):
+        p = _uf.get(x, x)
+        while p != x:
+            gp = _uf.get(p, p)
+            _uf[x] = gp
+            x, p = p, gp
+        return x
+
+    def boc_a0_pairs_with_components():
+        for src, terms in boc_a0_pairs():
+            if not exclude_for_boc_a0div(src):
+                for t in terms:
+                    if not exclude_for_boc_a0div(t):
+                        ra, rb = _uf_find(src), _uf_find(t)
+                        if ra != rb:
+                            _uf[ra] = rb
+            yield src, terms
+
+    boc_a0div = invert(boc_a0_pairs_with_components(), exclude_for_boc_a0div)
     log(f"boc_a0div: {len(boc_a0div)} entries")
 
     if mode == "projected":
@@ -501,6 +524,114 @@ def main():
         _value_cache[name] = (result, exact)
         return result, exact
 
+    # --- Exact fallback for dividing a Bockstein target by a0 ---------------------------------
+    # invert() above is a one-pass triangular solve: it skips any a0 relation that still has two
+    # or more unresolved targets when it is reached (the "stuck" lines in the log), typically
+    # because a second target sits in the top v0-powers of a tower, where a0 must be inverted as
+    # a block, not name by name. A name that only those relations could divide then has no entry
+    # in boc_a0div, and delta() fails. When that happens we instead solve exactly, mod 3, inside
+    # the connected component of the target:
+    #   * for each B2A seed in the component, form the forward vectors a0'^k(seed) on the
+    #     Bockstein side (a0' = the a0 relation restricted to non-excluded names), each paired
+    #     with its Novikov-side value a0^k(B2A[seed]);
+    #   * row-reduce the Bockstein sides, carrying the Novikov sides along;
+    #   * reduce the target T. If T reduces to zero, T == a0'(x) for some x in the span and the
+    #     carried Novikov side is the value of x (= delta). If it does not, T is outside the span
+    #     (typically it involves a second-copy class that no seed reaches): undetermined.
+    # A row that reduces to zero on the Bockstein side but carries a non-zero Novikov side means
+    # x is only determined up to ker(a0') with non-zero image, so the value is ambiguous: also
+    # reported as undetermined, never guessed.
+    _la_rels = {}          # relations (non-excluded part) of every component that contains a B2A seed
+    _la_seed_roots = None  # component roots containing a B2A seed; None until first needed
+    _la_systems = {}       # component root -> (pivot rows, has_ambiguity)
+    _la_stats = {"solved": 0, "outside_span": 0, "ambiguous": 0}
+
+    def _la_load_all():
+        # One scan of the a0 file, keeping the relations of the components that contain a seed
+        # (the only components where a value can be determined at all; they are a small
+        # fraction of the file).
+        nonlocal _la_seed_roots
+        _la_seed_roots = {_uf_find(k) for k in B2A if k in _uf}
+        for src, terms in boc_a0_pairs():
+            if exclude_for_boc_a0div(src) or _uf_find(src) not in _la_seed_roots:
+                continue
+            _la_rels[src] = {t: c for t, c in terms.items() if not exclude_for_boc_a0div(t)}
+
+    def _la_reduce(vec, pay, pivots):
+        """Reduce (vec, pay) against pivots in place, keeping pay = sum of the same row
+        combination. Returns the leading name left in vec, or None if vec became zero."""
+        while vec:
+            lead = min(vec)
+            if lead not in pivots:
+                return lead
+            pv, pp = pivots[lead]
+            f = vec[lead] * pow(pv[lead], -1, 3) % 3
+            for k, c in pv.items():
+                x = (vec.get(k, 0) - f * c) % 3
+                if x:
+                    vec[k] = x
+                else:
+                    del vec[k]
+            for k, c in pp.items():
+                x = (pay.get(k, 0) - f * c) % 3
+                if x:
+                    pay[k] = x
+                else:
+                    pay.pop(k, None)
+        return None
+
+    def _la_system(root):
+        if root in _la_systems:
+            return _la_systems[root]
+        pivots = {}
+        ambiguous = False
+        for seed in B2A:
+            if seed not in _uf or _uf_find(seed) != root:
+                continue
+            w = {seed: 1}
+            u = dict(B2A[seed])
+            for _ in range(_A0_CLOSURE_CAP + 15):
+                nxt = {}
+                for n, c in w.items():
+                    for t, c2 in _la_rels.get(n, {}).items():
+                        nxt[t] = (nxt.get(t, 0) + c * c2) % 3
+                w = {k: v for k, v in nxt.items() if v}
+                if not w:
+                    break
+                row, pay = dict(w), dict(u)
+                lead = _la_reduce(row, pay, pivots)
+                if lead is not None:
+                    pivots[lead] = (row, pay)
+                elif pay:
+                    ambiguous = True
+                u = lc_map(u, lambda m: a0table.get(m, {}))
+        _la_systems[root] = (pivots, ambiguous)
+        return _la_systems[root]
+
+    def delta_by_linear_algebra(elt):
+        """delta(elt) by exact linear algebra, or None if it cannot be determined."""
+        T = bockstein[elt]
+        if exclude_for_boc_a0div(T) or T not in _uf:
+            return None
+        if _la_seed_roots is None:
+            _la_load_all()
+        root = _uf_find(T)
+        if root not in _la_seed_roots:
+            _la_stats["outside_span"] += 1
+            return None
+        pivots, ambiguous = _la_system(root)
+        # Express T as a combination of pivot rows; the same combination of Novikov sides is
+        # the answer (the reduction subtracts, so accumulate with the opposite sign).
+        vec, pay = {T: 1}, {}
+        if _la_reduce(vec, pay, pivots) is not None:
+            _la_stats["outside_span"] += 1
+            return None
+        if ambiguous:
+            _la_stats["ambiguous"] += 1
+            return None
+        _la_stats["solved"] += 1
+        return {k: (-c) % 3 for k, c in pay.items() if c % 3}
+
     def delta(elt):
         # delta(elt) == bockstein[elt] / 3 (README: "d_r(x)=y ... hence
         # delta(x) = y/3"), i.e. exactly ONE division must be "spent" and
@@ -525,6 +656,18 @@ def main():
             for k2, c2 in v.items():
                 result[k2] = (result.get(k2, 0) + c * c2) % 3
         return {k: v for k, v in result.items() if v}
+
+    _delta_one_pass = delta
+
+    def delta(elt):
+        try:
+            return _delta_one_pass(elt)
+        except KeyError:
+            if bockstein.get(elt, "") != "":
+                v = delta_by_linear_algebra(elt)
+                if v is not None:
+                    return v
+            raise
 
     def beta_n(theta_table, elt):
         rtn = B2A_inv.get(elt, {})
@@ -922,6 +1065,10 @@ def main():
     if _truncation_hits:
         log(f"bockstein_value: nilpotence truncation fired {len(_truncation_hits)} times "
             f"({len(set(_truncation_hits))} distinct names) -- see NOTES.md")
+    if any(_la_stats.values()):
+        log(f"delta fallback (exact a0-division): {_la_stats['solved']} solved, "
+            f"{_la_stats['outside_span']} outside the span of the seed classes, "
+            f"{_la_stats['ambiguous']} ambiguous")
     log("Done.")
 
 
