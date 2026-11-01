@@ -135,14 +135,23 @@ cycle_name algNov_table::invalid(){
 //whole-Ptag behavior.
 std::set<cycle_name> algNov_table::cycle_pot(int pric, const std::vector<unsigned>* rows){
 	std::set<cycle_name> res;
+
+	//The pot is { v_0^j * b : b a monomial basis element of the primitives }.
+	//v_0 = p is a direction of its own only when the base ring has
+	//characteristic 0. At height n > 0 the base ring is BP_*/I_n, where p is
+	//0: make_vec builds the coefficient as power_p(j), so every j > 0 would
+	//contribute the ZERO vector and fill the table with garbage entries. The
+	//monomial basis that Ptag enumerates is already all of it there.
+	//Otherwise j never goes past Z3's precision (a v0^j multiple with
+	//j > MAX_VALUATION is exactly zero and would just be skipped later).
+	int max_j = BPoper->height > 0 ? 0 : (int)Z3_Op::MAX_VALUATION;
+
 	auto add_row = [&](unsigned i){
 		//construct ((l,0,v1^e1,...),gen_ind)
 		auto s = naming(Z3Oper->unit(1), i, *Ptag);
 		//compute the filtration
 		int l = filtration(s);
-		//j is the v0-power: never past Z3's precision (a v0^j multiple with
-		//j > MAX_VALUATION is exactly zero and would just be skipped later)
-		for(int j=0; j+l<=pric && j<=(int)Z3_Op::MAX_VALUATION; ++j){
+		for(int j=0; j<=max_j && j+l<=pric; ++j){
 			//construct ((l+j, j, v1^e1, ...), gen_ind)
 			s.first[0] = j+l;
 			s.first[1] = j;
