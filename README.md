@@ -42,6 +42,26 @@ anything. Output CSVs go directly into OUT_DIR (default: DIR). Beta product
 tables are normalised so that beta<sub>n</sub> · 1 is the class named for
 beta<sub>n</sub>.
 
+**Other comodules.** `mr_BP_comod` (built by `sh BP_comod_compile`) runs the
+same computation for Ext(BP<sub>*</sub>, M) with M one of a few built-in
+comodules: the sphere, S/α<sub>1</sub>, S ∨ S<sup>1</sup>, S/3, V(1) and
+S/α<sub>1</sub> ∧ S/3. Comodules killed by
+I<sub>n</sub> = (3, v<sub>1</sub>, …, v<sub>n−1</sub>), such as S/3 and V(1),
+are computed over BP<sub>*</sub>/I<sub>n</sub> with F<sub>3</sub>
+coefficients. It needs `BPtab` but not `mr_st`:
+
+    ./BPtab 30
+    ./mr_BP_comod 30 8 alpha_1         # writes 30_alpha_1_BP*.txt
+    ./mr_BP_comod --list               # the available comodules
+
+The output has the same table formats as `mr_BP`'s, with α<sub>1</sub>
+products but no β products. For a chart, convert it with
+`python3 scripts/convert_e5.py DIR OUT_DIR --module --prefix 30_alpha_1`
+and draw `OUT_DIR` with `data/python/solver_to_seqsee.py` from the
+ANSS_prime3 repository. Adding a comodule is described in
+`docs/GENERAL_COMODULES.md`; `ses_check.py` checks a two-cell complex
+against the sphere's E<sub>2</sub> page using the long exact sequence.
+
 ******************************************************************************************************
 
 The algorithm is explained in the pdf file MinimalResolution.pdf
@@ -60,15 +80,15 @@ sh BP_compile
 
 *******************************************************************************************************
 
-To get the minimal resolution for BP/I, for t<=50, s<=21 (say), run
+To get the minimal resolution for BP/I, for t<=25, s<=21 (say), run
 
 ./mr_st 25 21
 
-To get the structure maps of the BP Hopf algebroid for t<=50, run
+To get the structure maps of the BP Hopf algebroid for t<=25, run
 
 ./BPtab 25
 
-To get the minimal resolution for BP, for t<=50, s<=20, run
+To get the minimal resolution for BP, for t<=25, s<=20, run
 
 ./mr_BP 25 20
 
@@ -76,7 +96,7 @@ To get the minimal resolution for BP, for t<=50, s<=20, run
 
 Warning:
 
-The first input parameter is half of t.
+The first input parameter is t. (In the p=2 original it was half of t.)
 
 The three executalbes are dependent, and should be run in the above order. 
 
