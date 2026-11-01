@@ -198,13 +198,23 @@ def parse_args():
     g.add_argument("--ext-mod-3-40", action="store_true",
                     help="input is Ext(BP_*/3^40) data; project onto the "
                          "first copy (comparable to old Ext(BP_*) data).")
+    g.add_argument("--module", action="store_true",
+                    help="input is an mr_BP_comod run, i.e. Ext of a comodule M "
+                         "as a module over the sphere's Ext: write E5_rank.csv "
+                         "and E5_alpha1_products.csv only (M's own classes, "
+                         "unprojected; there are no beta tables for comodules).")
+    p.add_argument("--prefix", default=None,
+                    help="file prefix to read, e.g. 30 for 30_BP*.txt or "
+                         "30_alpha_1 for 30_alpha_1_BP*.txt (default: the "
+                         "first *_BPAANSS_table.txt found in DIR)")
     args = p.parse_args()
-    if not (args.full_ext or args.ext_mod_3_40):
+    if not (args.full_ext or args.ext_mod_3_40 or args.module):
         p.exit(2, "convert_e5.py: nothing written -- pass exactly one of:\n"
                "  --ext-mod-3-40   Ext(BP_*/3^40) data (current mr_BP output), "
                "projected onto the first copy\n"
                "  --full-ext       old Ext(BP_*) data, or Ext(BP_*/3^40) data with "
-               "the second copies kept\n")
+               "the second copies kept\n"
+               "  --module         an mr_BP_comod run (ranks and alpha1 products only)\n")
     return args
 
 
@@ -213,7 +223,7 @@ def main():
     source_dir = args.dir
     out_dir = args.out_dir if args.out_dir is not None else source_dir
     out_dir.mkdir(exist_ok=True)
-    prefix = find_prefix(source_dir)
+    prefix = args.prefix if args.prefix is not None else find_prefix(source_dir)
     log(f"prefix: {prefix!r}")
 
     log("Parsing degree table...")
@@ -245,6 +255,7 @@ def main():
         s, f, a, i = deg_table[name]
         return f"{s}_{f}_{i}"
 
+
     log("Writing E5_rank.csv...")
     rank_rows = sorted((s, f, len(names)) for (s, f), names in basis_by_degree.items())
     with (out_dir / "E5_rank.csv").open("w", newline="") as fh:
@@ -256,6 +267,75 @@ def main():
     log("Parsing alpha1 (h0) table...")
     h0table = parse_mult_file(source_dir / f"{prefix}_BPAANSS_h0.txt")
     log(f"h0table: {len(h0table)} entries")
+
+    all_failures = set()
+
+    def write_products(method_name, method, shift_s, shift_f, multiplier_alias, multiplier_adams):
+        product_rows = []
+        zero_count = 0
+        error_count = 0
+
+        for source, (s1, f1, adams1, idx1) in deg_table.items():
+            s2, f2 = s1 + shift_s, f1 + shift_f
+            try:
+                terms = method(source)
+            except KeyError:
+                minimum = adams1 + multiplier_adams
+                receivers = [
+                    n for n in basis_by_degree.get((s2, f2), ())
+                    if deg_table[n][2] >= minimum
+                ]
+                if receivers:
+                    error_count += 1
+                    all_failures.add((multiplier_alias, alias(source)))
+                else:
+                    zero_count += 1
+                continue
+
+            terms = {k: v for k, v in terms.items() if v}
+            if not terms:
+                zero_count += 1
+                continue
+
+            basis = basis_by_degree.get((s2, f2), [])
+            expr_terms = [f"{terms[t]}*{alias(t)}" for t in basis if terms.get(t)]
+            expr = "+".join(expr_terms) if expr_terms else "0"
+            product_rows.append((s1, f1, alias(source), expr))
+
+        product_rows.sort(key=lambda r: (r[0], r[1]))
+        out = out_dir / f"E5_{method_name}_products.csv"
+        with out.open("w", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(["factor1", "factor2", "result"])
+            for _s1, _f1, factor2, expr in product_rows:
+                w.writerow([multiplier_alias, factor2, expr])
+        log(f"{method_name}: {len(product_rows)} nonzero rows, {zero_count} zero omitted, "
+            f"{error_count} undetermined")
+
+    if args.module:
+        # Ext(M) for a comodule M is a module over the sphere's Ext, so the
+        # multiplier alpha1 is not one of M's own classes: label it by the
+        # sphere's name for it (stem 3, filtration 1, index 0) and take its
+        # Adams degree s+n = 1. Only factor2 and result are M's classes.
+        log("[module] Writing E5_alpha1_products.csv...")
+        write_products("alpha1", lambda elt: h0table.get(elt, {}), 3, 1, "3_1_0", 1)
+        if all_failures:
+            log(f"[module] {len(all_failures)} alpha1 products undetermined (not written)")
+        log("Done.")
+        return
+
+    # A product table is only written if its multiplier's bidegree is inside
+    # the computed range (e.g. beta_{6/3} at stem 82 needs t >= 84); the
+    # others are skipped rather than failing the whole conversion.
+    outputs = []
+    for config in OUTPUTS:
+        if config["shift"] in basis_by_degree:
+            outputs.append(config)
+        else:
+            log(f"{config['method']}: multiplier bidegree {config['shift']} is outside "
+                f"this run's range -- no E5_{config['method']}_products.csv")
+    theta_files = {m: BETA_THETA_FILE[m] for m in (c["method"] for c in outputs)
+                   if m in BETA_THETA_FILE}
 
     log("Parsing algNSS a0 (multiply-by-3) table...")
     a0table = parse_mult_file(source_dir / f"{prefix}_BPAANSS_a0.txt")
@@ -431,7 +511,7 @@ def main():
 
     log("Parsing the six theta tables (filtered to needed keys)...")
     beta_table = {}
-    for method, suffix in BETA_THETA_FILE.items():
+    for method, suffix in theta_files.items():
         beta_table[method] = parse_mult_file_filtered(source_dir / f"{prefix}{suffix}", needed_keys)
         log(f"  {method}: {len(beta_table[method])} rows kept")
 
@@ -678,11 +758,9 @@ def main():
     def alpha1(elt):
         return h0table.get(elt, {})
 
-    all_failures = set()
-
     if mode == "unprojected":
         log("Computing product tables...")
-        for config in OUTPUTS:
+        for config in outputs:
             method_name = config["method"]
             shift_s, shift_f = config["shift"]
             multiplier = basis_by_degree[(shift_s, shift_f)][0]
@@ -710,50 +788,11 @@ def main():
                 def method(x, m=method_name, s=inv_c):
                     return {k: (v * s) % 3 for k, v in beta_n(beta_table[m], x).items()}
 
-            product_rows = []
-            zero_count = 0
-            error_count = 0
-
-            for source, (s1, f1, adams1, idx1) in deg_table.items():
-                s2, f2 = s1 + shift_s, f1 + shift_f
-                try:
-                    terms = method(source)
-                except KeyError:
-                    minimum = adams1 + multiplier_adams
-                    receivers = [
-                        n for n in basis_by_degree.get((s2, f2), ())
-                        if deg_table[n][2] >= minimum
-                    ]
-                    if receivers:
-                        error_count += 1
-                        all_failures.add((multiplier_alias, alias(source)))
-                    else:
-                        zero_count += 1
-                    continue
-
-                terms = {k: v for k, v in terms.items() if v}
-                if not terms:
-                    zero_count += 1
-                    continue
-
-                basis = basis_by_degree.get((s2, f2), [])
-                expr_terms = [f"{terms[t]}*{alias(t)}" for t in basis if terms.get(t)]
-                expr = "+".join(expr_terms) if expr_terms else "0"
-                product_rows.append((s1, f1, alias(source), expr))
-
-            product_rows.sort(key=lambda r: (r[0], r[1]))
-            out = out_dir / f"E5_{method_name}_products.csv"
-            with out.open("w", newline="") as fh:
-                w = csv.writer(fh)
-                w.writerow(["factor1", "factor2", "result"])
-                for _s1, _f1, factor2, expr in product_rows:
-                    w.writerow([multiplier_alias, factor2, expr])
-            log(f"{method_name}: {len(product_rows)} nonzero rows, {zero_count} zero omitted, "
-                f"{error_count} undetermined")
+            write_products(method_name, method, shift_s, shift_f, multiplier_alias, multiplier_adams)
 
     else:  # mode == "projected"
         log("[projected] Building first-copy generators from B2A keys...")
-        METHODS = [c["method"] for c in OUTPUTS]
+        METHODS = [c["method"] for c in outputs]
 
         def h0_extend(vec):
             return lc_map(vec, lambda n: h0table.get(n, {}))
@@ -938,7 +977,7 @@ def main():
         log("[projected] Computing product tables...")
         residual_violation_count = 0
         residual_examples = []
-        for config in OUTPUTS:
+        for config in outputs:
             method_name = config["method"]
             shift_s, shift_f = config["shift"]
             target_home = (shift_s, shift_f)
