@@ -1004,10 +1004,22 @@ int main(int argc, char **argv) {
 
     // ---- Output ---------------------------------------------------------------
     PROF_SCOPE("output: products");
+    // The resolution only exists up to internal degree MOP.maxDeg, so alpha*beta is
+    // only meaningful when deg(alpha) + deg(beta) <= maxDeg. Past that, the reduction
+    // against the cycle tables runs on absent data and returns classes of the wrong
+    // degree (e.g. {6-115}*h0 -> {7-94}, stem 94 -> stem 73).
+    const int deg_bb = R[bs].F.generators.degree[bb].deg;
+    auto in_range = [&](int s, int a) {
+        return R[s].F.generators.degree[a].deg + deg_bb <= (int)MOP.maxDeg;
+    };
     if (argc == 7) {
         int as = std::atoi(argv[3]), aa = std::atoi(argv[4]);
         if (as < 0 || as > maxlev) {
             std::cerr << "alpha filtration out of lifted range (<= " << maxlev << ")\n";
+            return 1;
+        }
+        if (!in_range(as, aa)) {
+            std::cerr << "product lands above the resolution's max degree " << MOP.maxDeg << "\n";
             return 1;
         }
         bool ok;
@@ -1024,6 +1036,7 @@ int main(int argc, char **argv) {
                 // feeding the differential into level s+1); tables[s].tag_index holds
                 // level-(s-1) indices and is the wrong table to check here.
                 if (s + 1 < (int)tables.size() && tables[s + 1].tag_index.count(a)) continue;
+                if (!in_range(s, a)) continue;
                 bool ok;
                 TVecSum res = fwd_product(s, a, ok);
                 // Line format: {bs-bb}<TAB>*<TAB>{s-a}<TAB>-><TAB>product

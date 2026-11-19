@@ -43,6 +43,8 @@ allocations); preloading jemalloc removes most of that. For example, with degree
 (adjust the jemalloc path for your system). The product table goes to stdout; progress and
 a profile summary (time, memory, CPU utilisation per step) go to stderr.
 
+- Products are only printed when they land within the resolution's range,
+  deg(alpha) + deg(beta) <= max_deg.
 - Memory: at degree 100 / length 49, multiplication by h5 peaked at about 28 GB, and
   products by all indecomposables through filtration 7 fit in 80 GB.
 - Each finished level k of the chain map is cached as `<md>_yoneda2_<bs>_<bb>_phi<k>`
