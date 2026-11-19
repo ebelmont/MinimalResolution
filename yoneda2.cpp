@@ -200,6 +200,11 @@ int main(int argc, char **argv) {
     int resolution_length = std::atoi(argv[2]);
     string pre            = string(argv[1]) + "_";
 
+    // stdout carries ONLY the product table. `out` writes to the real stdout; std::cout is
+    // pointed at stderr so any stray print from the library code lands there instead.
+    std::ostream out(std::cout.rdbuf());
+    std::cout.rdbuf(std::cerr.rdbuf());
+
     // Module operations
     matrix<tauPoly>::moduleOper      = &tau_module_oper;
     matrix<motSteenrod>::moduleOper  = &motSteenrod_module_oper;
@@ -1008,10 +1013,10 @@ int main(int argc, char **argv) {
         bool ok;
         TVecSum res = fwd_product(as, aa, ok);
         if (!ok)
-            std::cout << "{" << as << "-" << aa << "} * {" << bs << "-" << bb << "}  =  ?\n";
+            out << "{" << as << "-" << aa << "} * {" << bs << "-" << bb << "}  =  ?\n";
         else
-            std::cout << "{" << as << "-" << aa << "} * {" << bs << "-" << bb << "}  =  "
-                      << fmt(as+bs, res) << "\n";
+            out << "{" << as << "-" << aa << "} * {" << bs << "-" << bb << "}  =  "
+                << fmt(as+bs, res) << "\n";
     } else {
         for (int s = 0; s <= maxlev; ++s)
             for (unsigned a = 0; a < R[s].F.generators.rank; ++a) {
@@ -1021,9 +1026,11 @@ int main(int argc, char **argv) {
                 if (s + 1 < (int)tables.size() && tables[s + 1].tag_index.count(a)) continue;
                 bool ok;
                 TVecSum res = fwd_product(s, a, ok);
-                std::cout << "{" << s << "-" << a << "}\t->\t"
-                          << (ok ? fmt(s+bs, res) : "?") << "\n";
+                // Line format: {bs-bb}<TAB>*<TAB>{s-a}<TAB>-><TAB>product
+                out << "{" << bs << "-" << bb << "}\t*\t{" << s << "-" << a << "}\t->\t"
+                    << (ok ? fmt(s+bs, res) : "?") << "\n";
             }
     }
+    out << std::flush;
     return 0;
 }

@@ -3,7 +3,7 @@
 
 //constructor
 Fp_Op::Fp_Op(int p) : prime(p){
-	std::cout << "Fp operations initialized with p=" << prime << "\n" << std::flush;
+	std::cerr << "Fp operations initialized with p=" << prime << "\n" << std::flush;
 }
     
 //addition
