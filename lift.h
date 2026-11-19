@@ -3,6 +3,9 @@
 #include"hopf_algebroid.h"
 #include"mot_steenrod.h"
 #include"matrices_mem.h"
+#include"profile.h"
+#include<omp.h>
+#include<algorithm>
 #include<cstdio>
 #include<cstdlib>
 
@@ -46,24 +49,57 @@ vectors<matrix_index,ring> cofree_adjoint_row(
 // through the ordinary single-monomial machinery, and re-summing the results as a
 // genuine tauPolySum via tauPolySum_module_oper's real polynomial addition.
 
+// Turn a list of (target index, tau-exponent) contributions into the corresponding
+// tauPolySum-valued vector: equal pairs cancel in pairs (coefficients are in F2); the result has
+// terms ascending in index, each a polynomial with ascending exponents, and no zero terms.
+// Equivalent to adding the contributions one at a time with tauPolySum_module_oper.add, without
+// the quadratic cost of repeatedly merging into a growing result.
+inline vectors<matrix_index,tauPolySum> sum_from_pairs(std::vector<std::pair<matrix_index, exponent>> &pairs){
+    std::sort(pairs.begin(), pairs.end());
+    vectors<matrix_index,tauPolySum> result = tauPolySum_module_oper.zero();
+    static const auto one_term = tauPolySum_oper.monomial((exponent)0).dataArray[0];
+    size_t a = 0;
+    while(a < pairs.size()){
+        size_t b = a;
+        while(b < pairs.size() && pairs[b].first == pairs[a].first) ++b;
+        tauPolySum coef;
+        size_t c = a;
+        while(c < b){
+            size_t d = c;
+            while(d < b && pairs[d].second == pairs[c].second) ++d;
+            if((d - c) % 2 == 1) coef.push({(exponent)pairs[c].second, one_term.coeficient});
+            c = d;
+        }
+        if(!coef.dataArray.empty()) result.push({pairs[a].first, std::move(coef)});
+        a = b;
+    }
+    return result;
+}
+
 // Apply a tauPoly-valued matrix M to a tauPolySum-valued vector v (termwise per
 // tau-monomial of v, re-summed genuinely).
 template<typename ring>
 vectors<matrix_index,tauPolySum> apply_ring_matrix_to_sum(matrix<ring> &M, vectors<matrix_index,tauPolySum> const &v){
-    vectors<matrix_index,tauPolySum> result = tauPolySum_module_oper.zero();
+    // Gather every (target index, tau-exponent) contribution, then sort and cancel equal pairs
+    // (the coefficients are in F2, so two equal contributions cancel).  This gives the same
+    // vector as adding the contributions one at a time, without the quadratic repeated merging.
+    typedef std::pair<matrix_index, exponent> contribution_t;
+    std::vector<contribution_t> pairs;
+    matrix_mem<ring> *mm = dynamic_cast<matrix_mem<ring>*>(&M);
     for(auto &vterm : v.dataArray){
-        auto row = M.find(vterm.ind);
+        vectors<matrix_index,ring> row_copy;
+        if(!mm) row_copy = M.find(vterm.ind);
+        const vectors<matrix_index,ring> &row = mm ? mm->row_ref(vterm.ind) : row_copy;
         for(auto &monoterm : vterm.coeficient.dataArray){
             ring shift = (ring)monoterm.ind;
             for(auto &rowterm : row.dataArray){
                 ring shifted = tau_oper.multiply(rowterm.coeficient, shift);
                 if(tau_oper.isZero(shifted)) continue;
-                auto contribution = tauPolySum_module_oper.singleton(rowterm.ind, liftToPolySum(shifted));
-                result = tauPolySum_module_oper.add(std::move(result), std::move(contribution));
+                pairs.push_back({rowterm.ind, (exponent)shifted});
             }
         }
     }
-    return result;
+    return sum_from_pairs(pairs);
 }
 
 // Genuine multi-term variant of cofree_adjoint_row, implementing the cofree-up formula
@@ -84,10 +120,18 @@ vectors<matrix_index,tauPolySum> cofree_adjoint_row_sum(
     int i,
     Hopf_Algebroid<ring, algebroid> &HA)
 {
+    PROF_SCOPE_FINE("lift:cofree_adjoint_row_sum(one row)");
     auto ci = F_src.coaction(i);
-    vectors<matrix_index, tauPolySum> result = tauPolySum_module_oper.zero();
+    const matrix_index tgt_rank = (matrix_index)F_tgt.total_rank;
+    // Gather all (index, tau-exponent) contributions, then sort and cancel (see sum_from_pairs);
+    // contributions at indices >= tgt_rank are dropped as they are produced (the old code
+    // filtered them after summing; indices are independent so the result is the same).
+    std::vector<std::pair<matrix_index, exponent>> pairs;
+    matrix_mem<tauPolySum> *lgm = dynamic_cast<matrix_mem<tauPolySum>*>(&lg);
     for(auto &cterm : ci.dataArray){
-        auto V = lg.find(cterm.ind);
+        vectors<matrix_index,tauPolySum> V_copy;
+        if(!lgm) V_copy = lg.find(cterm.ind);
+        const vectors<matrix_index,tauPolySum> &V = lgm ? lgm->row_ref(cterm.ind) : V_copy;
         for(auto &vterm : V.dataArray){
             // vterm.ind is a F_tgt cogenerator index (not a raw position); its base
             // position in F_tgt is position_of_gens[vterm.ind].
@@ -97,13 +141,14 @@ vectors<matrix_index,tauPolySum> cofree_adjoint_row_sum(
                 algebroid contribution = HA.algebroidRingOper->multiply(cterm.coeficient, HA.etaR(monomial_r));
                 if(HA.algebroidRingOper->isZero(contribution)) continue;
                 auto expanded = HA.algebroid2vector(contribution, cogen_base);
-                auto expanded_sum = liftToPolySum(expanded);
-                result = tauPolySum_module_oper.add(std::move(result), std::move(expanded_sum));
+                for(auto &tm : expanded.dataArray){
+                    if(tau_oper.isZero(tm.coeficient) || tm.ind >= tgt_rank) continue;
+                    pairs.push_back({tm.ind, (exponent)tm.coeficient});
+                }
             }
         }
     }
-    matrix_index tgt_rank = (matrix_index)F_tgt.total_rank;
-    return tauPolySum_module_oper.filter([tgt_rank](matrix_index n){ return n < tgt_rank; }, result);
+    return sum_from_pairs(pairs);
 }
 
 // tauPolySum variant of lift_first_step (base case k=0, no chain condition to solve --
@@ -139,12 +184,12 @@ void lift_first_step_sum(
             if(G_src.find_index(i) < 0) return tauPolySum_module_oper.zero();
             return v_cogen;
         };
-    lg.construct(G_src.total_rank, lg_rows);
+    { PROF_SCOPE("lift_first_step_sum: build lg rows (construct)"); lg.construct(G_src.total_rank, lg_rows); }
 
     std::function<vectors<matrix_index,tauPolySum>(int)> phi_rows =
         [&lg, &G_src, &G_tgt, &HA](int i){
             return cofree_adjoint_row_sum(lg, G_src, G_tgt, i, HA); };
-    phi.construct(G_src.total_rank, phi_rows);
+    { PROF_SCOPE("lift_first_step_sum: build phi rows (construct)"); phi.construct_parallel(G_src.total_rank, phi_rows); }
 }
 
 // Echelon-reduce a set of rows to tau^0 pivots via TRUE Gauss-Jordan (full reduced row
@@ -183,7 +228,7 @@ void lift_first_step_sum(
 // than fall back to a torsion/twisted pivot (see recover_inv_ind for the analogous
 // convention).
 template<typename ring>
-std::vector<matrix_index> echelon_pivots_tau0(
+std::vector<matrix_index> echelon_pivots_tau0_serial(
     std::vector<vectors<matrix_index,ring>> &rows,
     ModuleOp<matrix_index,ring> *modOper,
     std::vector<vectors<matrix_index,tauPolySum>> *rhs = nullptr)
@@ -193,7 +238,12 @@ std::vector<matrix_index> echelon_pivots_tau0(
     std::map<matrix_index,unsigned> pivot_of_col;
     RingOp<ring> *ringOper = modOper->ringOper;
 
+    // Instrumentation (printed once at the end via prof_mark; no effect on results).
+    double t_fwd = 0, t_pick = 0, t_back = 0;
+    unsigned long n_sweeps = 0, n_fwd_ops = 0, n_fwd_lookups = 0, n_back_lookups = 0, n_back_ops = 0;
+
     for(unsigned j = 0; j < n; ++j){
+        double t0 = prof::now();
         // A SINGLE pass over pivot_of_col is not enough: eliminating one already-known
         // column can reintroduce nonzero content at a DIFFERENT already-known column
         // this same pass already visited (since std::map iterates in ascending column
@@ -203,10 +253,13 @@ std::vector<matrix_index> echelon_pivots_tau0(
         bool changed = true;
         while(changed){
             changed = false;
+            ++n_sweeps;
             for(auto &pc : pivot_of_col){
                 matrix_index col = pc.first;
                 ring coeff = modOper->component(col, rows[j]);
+                ++n_fwd_lookups;
                 if(!ringOper->isZero(coeff)){
+                    ++n_fwd_ops;
                     auto sub = modOper->scalor_mult(coeff, rows[pc.second]);
                     rows[j] = modOper->add(std::move(rows[j]), modOper->minus(sub));
                     if(rhs){
@@ -220,6 +273,7 @@ std::vector<matrix_index> echelon_pivots_tau0(
             }
         }
 
+        double t1 = prof::now(); t_fwd += t1 - t0;
         matrix_index chosen = (matrix_index)-1;
         for(auto &tm : rows[j].dataArray){
             if(ringOper->invertible(tm.coeficient)){ chosen = tm.ind; break; }
@@ -244,9 +298,12 @@ std::vector<matrix_index> echelon_pivots_tau0(
         // every OTHER already-finalized row too, not just eliminate earlier pivots
         // from row j -- see the function comment above for why forward-only isn't
         // enough.
+        double t2 = prof::now(); t_pick += t2 - t1;
         for(unsigned j2 = 0; j2 < j; ++j2){
             ring coeff2 = modOper->component(chosen, rows[j2]);
+            ++n_back_lookups;
             if(!ringOper->isZero(coeff2)){
+                ++n_back_ops;
                 auto sub2 = modOper->scalor_mult(coeff2, rows[j]);
                 rows[j2] = modOper->add(std::move(rows[j2]), modOper->minus(sub2));
                 if(rhs){
@@ -257,8 +314,150 @@ std::vector<matrix_index> echelon_pivots_tau0(
                 }
             }
         }
+        t_back += prof::now() - t2;
+    }
+    if(prof::level() > 0){
+        unsigned long nnz = 0, rnnz = 0;
+        for(auto &r : rows) nnz += r.dataArray.size();
+        if(rhs) for(auto &r : *rhs) rnnz += r.dataArray.size();
+        char buf[512];
+        snprintf(buf, sizeof buf,
+            "echelon_pivots_tau0 n=%u: forward %.1fs (%lu sweeps, %lu lookups, %lu row ops), "
+            "pick %.1fs, back-elim %.1fs (%lu lookups, %lu row ops); final nnz rows=%lu (avg %.1f) rhs=%lu (avg %.1f)",
+            n, t_fwd, n_sweeps, n_fwd_lookups, n_fwd_ops, t_pick, t_back, n_back_lookups, n_back_ops,
+            nnz, n ? (double)nnz/n : 0.0, rnnz, n ? (double)rnnz/n : 0.0);
+        prof_mark(buf);
     }
     return pivot;
+}
+
+// Blocked parallel version of echelon_pivots_tau0 -- produces exactly the same rows,
+// pivots and rhs as the serial version (see the notes: the final reduced row for each row j
+// is unique given the earlier pivots, so only the schedule of the work differs).
+//
+// Invariant: every finalized pivot row has coefficient exactly 0 at every OTHER pivot
+// column and 1 at its own.  Hence reducing a row against a set of pivot rows needs ONE
+// pass over the row's own nonzero terms (the coefficients at pivot columns do not change
+// as other pivot rows are subtracted), instead of repeated sweeps over all pivot columns.
+//
+// Rows are processed in blocks of BLOCK:
+//   phase 1 (parallel): reduce each block row against all pivots of EARLIER blocks;
+//   phase 2 (serial, O(BLOCK^2)): finish the block row by row -- reduce against earlier
+//           pivots of this block, choose the pivot, normalize, clear that column from the
+//           earlier rows of this block;
+//   phase 3 (parallel): clear the block's pivot columns from all rows of earlier blocks.
+// One thread team for the whole call; two barriers per block.
+template<typename ring>
+std::vector<matrix_index> echelon_pivots_tau0_blocked(
+    std::vector<vectors<matrix_index,ring>> &rows,
+    ModuleOp<matrix_index,ring> *modOper,
+    std::vector<vectors<matrix_index,tauPolySum>> *rhs = nullptr)
+{
+    const unsigned n = (unsigned)rows.size();
+    std::vector<matrix_index> pivot(n, (matrix_index)-1);
+    RingOp<ring> *ringOper = modOper->ringOper;
+
+    matrix_index maxcol = 0;
+    for(auto &r : rows) for(auto &tm : r.dataArray) if(tm.ind > maxcol) maxcol = tm.ind;
+    std::vector<int> pivrow((size_t)maxcol + 1, -1);   // column -> row that pivots there
+
+    const int nth = omp_get_max_threads();
+    unsigned B = (unsigned)std::max(16, std::min(512, (int)(n / (4 * nth))));
+    if(const char *e = getenv("YONEDA2_ECHELON_BLOCK")) { int v = atoi(e); if(v > 0) B = (unsigned)v; }
+
+    // row r -= coeff * row src   (and the same on rhs)
+    auto sub_row = [&](unsigned r, ring coeff, unsigned src){
+        auto sub = modOper->scalor_mult(coeff, rows[src]);
+        rows[r] = modOper->add(std::move(rows[r]), modOper->minus(sub));
+        if(rhs){
+            auto rsub = tauPolySum_module_oper.scalor_mult(liftToPolySum(coeff), (*rhs)[src]);
+            (*rhs)[r] = tauPolySum_module_oper.add(
+                std::move((*rhs)[r]), tauPolySum_module_oper.minus(rsub));
+        }
+    };
+    // reduce row r against every pivot row src with lo <= src < hi, using r's own terms
+    auto reduce = [&](unsigned r, int lo, int hi){
+        std::vector<std::pair<unsigned,ring>> hits;
+        for(auto &tm : rows[r].dataArray){
+            int src = pivrow[tm.ind];
+            if(src >= lo && src < hi) hits.push_back({(unsigned)src, tm.coeficient});
+        }
+        for(auto &h : hits) sub_row(r, h.second, h.first);
+    };
+
+    double t_p1 = 0, t_p2 = 0, t_p3 = 0;
+    unsigned nblocks = 0;
+
+    #pragma omp parallel
+    {
+        for(unsigned j0 = 0; j0 < n; j0 += B){
+            const unsigned j1 = std::min(n, j0 + B);
+            double ta = prof::now();
+            // phase 1
+            #pragma omp for schedule(dynamic,2)
+            for(unsigned j = j0; j < j1; ++j) reduce(j, 0, (int)j0);
+            double tb = prof::now();
+            // phase 2
+            #pragma omp single
+            {
+                for(unsigned j = j0; j < j1; ++j){
+                    reduce(j, (int)j0, (int)j);
+                    matrix_index chosen = (matrix_index)-1;
+                    for(auto &tm : rows[j].dataArray){
+                        if(ringOper->invertible(tm.coeficient)){ chosen = tm.ind; break; }
+                    }
+                    if(chosen == (matrix_index)-1){
+                        fprintf(stderr, "INVARIANT BROKEN: echelon_pivots_tau0: row %u (of %u) has no "
+                                "tau^0 leading term left after eliminating earlier pivots -- "
+                                "image(inj_k) is not a clean F2[tau]-free summand -- aborting\n", j, n);
+                        abort();
+                    }
+                    ring pivco = modOper->component(chosen, rows[j]);
+                    if(pivco != ringOper->unit(1)){
+                        rows[j] = modOper->scalor_mult(ringOper->inverse(pivco), rows[j]);
+                        if(rhs) (*rhs)[j] = tauPolySum_module_oper.scalor_mult(
+                            liftToPolySum(ringOper->inverse(pivco)), (*rhs)[j]);
+                    }
+                    pivot[j] = chosen;
+                    pivrow[chosen] = (int)j;
+                    for(unsigned j2 = j0; j2 < j; ++j2){
+                        ring coeff2 = modOper->component(chosen, rows[j2]);
+                        if(!ringOper->isZero(coeff2)) sub_row(j2, coeff2, j);
+                    }
+                }
+            }   // implicit barrier
+            double tc = prof::now();
+            // phase 3
+            #pragma omp for schedule(dynamic,16)
+            for(unsigned r = 0; r < j0; ++r) reduce(r, (int)j0, (int)j1);
+            double td = prof::now();
+            #pragma omp master
+            { t_p1 += tb - ta; t_p2 += tc - tb; t_p3 += td - tc; ++nblocks; }
+        }
+    }
+    if(prof::level() > 0){
+        unsigned long nnz = 0, rnnz = 0;
+        for(auto &r : rows) nnz += r.dataArray.size();
+        if(rhs) for(auto &r : *rhs) rnnz += r.dataArray.size();
+        char buf[512];
+        snprintf(buf, sizeof buf,
+            "echelon_pivots_tau0 (blocked, B=%u, %d threads, %u blocks) n=%u: phase1 (parallel) %.1fs, "
+            "phase2 (serial) %.1fs, phase3 (parallel) %.1fs; final nnz rows=%lu (avg %.1f) rhs=%lu (avg %.1f)",
+            B, nth, nblocks, n, t_p1, t_p2, t_p3, nnz, n ? (double)nnz/n : 0.0, rnnz, n ? (double)rnnz/n : 0.0);
+        prof_mark(buf);
+    }
+    return pivot;
+}
+
+template<typename ring>
+std::vector<matrix_index> echelon_pivots_tau0(
+    std::vector<vectors<matrix_index,ring>> &rows,
+    ModuleOp<matrix_index,ring> *modOper,
+    std::vector<vectors<matrix_index,tauPolySum>> *rhs = nullptr)
+{
+    static const bool use_serial = getenv("YONEDA2_SERIAL_ECHELON") != nullptr;
+    if(use_serial) return echelon_pivots_tau0_serial(rows, modOper, rhs);
+    return echelon_pivots_tau0_blocked(rows, modOper, rhs);
 }
 
 // tauPolySum variant of lift_one_step, using the TARGET's cofree universal property
@@ -306,6 +505,10 @@ void lift_one_step_sum(
     // array in lockstep with the row reduction (CLAUDE.md pitfall #13) -- reducing the
     // rows without also reducing this rhs was a real, previously-shipped bug here.
     std::vector<vectors<matrix_index,tauPolySum>> prescribed(X_rank);
+    {
+    PROF_SCOPE("lift_one_step_sum: prescribed values");
+    // Independent per x (reads phi_prev / qut / inj only, writes prescribed[x]) -> parallel.
+    #pragma omp parallel for schedule(dynamic,16)
     for(unsigned x = 0; x < X_rank; ++x){
         // recover_inv_ind already hard-aborts unless the preimage is a clean tau^0
         // singleton, so inv_tau_prev[x] must be tau^0 here; enforce that explicitly
@@ -327,6 +530,7 @@ void lift_one_step_sum(
             if(c >= 0) prescribed[x].push({(matrix_index)c, tm.coeficient});
         }
     }
+    }
 
     // Echelon-reduce {inj_src(x) : x in 0..X_rank-1} to tau^0 pivots -- phi_bar is
     // pinned exactly at these pivot positions (see CLAUDE.md Step 2), free (=0)
@@ -338,7 +542,8 @@ void lift_one_step_sum(
     std::vector<vectors<matrix_index,ring>> inj_rows(X_rank);
     for(unsigned x = 0; x < X_rank; ++x)
         inj_rows[x] = inj_src.find(x);
-    std::vector<matrix_index> pivot = echelon_pivots_tau0(inj_rows, HA.moduleOper, &prescribed);
+    std::vector<matrix_index> pivot;
+    { PROF_SCOPE("lift_one_step_sum: echelon_pivots_tau0"); pivot = echelon_pivots_tau0(inj_rows, HA.moduleOper, &prescribed); }
 
     // echelon_pivots_tau0 now produces TRUE reduced row echelon form (full
     // Gauss-Jordan, not just forward elimination) with `prescribed` carried through
@@ -357,7 +562,7 @@ void lift_one_step_sum(
     std::function<vectors<matrix_index,tauPolySum>(int)> phi_rows =
         [&lg, &G_src, &G_tgt, &HA](int i){
             return cofree_adjoint_row_sum(lg, G_src, G_tgt, i, HA); };
-    phi.construct(G_src.total_rank, phi_rows);
+    { PROF_SCOPE("lift_one_step_sum: build phi rows (construct)"); phi.construct_parallel(G_src.total_rank, phi_rows); }
 }
 
 // Recover the canonical preimages of C generators in F under the quotient map qut: F -> C.

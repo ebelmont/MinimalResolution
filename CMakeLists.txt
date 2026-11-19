@@ -232,7 +232,9 @@ add_executable(yoneda2
   yoneda2.cpp tao_bockstein.cpp mot_steenrod.cpp exponents.cpp Fp.cpp
 )
 set_target_properties(yoneda2 PROPERTIES CXX_STANDARD 14)
-target_link_libraries(yoneda2 PRIVATE homebrew_omp)
+# profile.h starts a heartbeat thread (std::thread), which needs the thread library.
+find_package(Threads REQUIRED)
+target_link_libraries(yoneda2 PRIVATE homebrew_omp Threads::Threads)
 list(APPEND EXPONENT_WIDTH_TARGETS yoneda2)
 
 # chain-map commutativity tests for the Yoneda lift

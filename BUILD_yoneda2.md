@@ -30,3 +30,24 @@ which computes {4-6} * {6-9}. E.g. you can check this equals ./yoneda2 40 30 6 9
 There is also a "table mode"
 ./yoneda2 40 30 4 6
 which computes {4-6} times all generators in range.
+
+## Running large cases
+
+yoneda2 uses OpenMP, so set `OMP_NUM_THREADS` to the number of cores you have. With several
+threads, glibc's malloc becomes a bottleneck (threads contend over billions of small
+allocations); preloading jemalloc removes most of that. For example, with degree-100 data:
+
+    OMP_NUM_THREADS=8 OMP_WAIT_POLICY=passive LD_PRELOAD=/usr/lib64/libjemalloc.so.1 \
+        ./yoneda2 100 49 1 2 > products.txt 2> log.txt
+
+(adjust the jemalloc path for your system). The product table goes to stdout; progress and
+a profile summary (time, memory, CPU utilisation per step) go to stderr.
+
+- Memory: at degree 100 / length 49, multiplication by h5 peaked at about 28 GB, and
+  products by all indecomposables through filtration 7 fit in 80 GB.
+- Each finished level k of the chain map is cached as `<md>_yoneda2_<bs>_<bb>_phi<k>`
+  (about 5 GB in total for h2 at degree 100) and reused by later runs with the same beta.
+  Delete these files whenever the resolution is regenerated.
+- Debug switches: `YONEDA2_SERIAL_ECHELON=1` (old serial row reduction),
+  `YONEDA2_SYNC_SAVE=1` (save levels in the foreground), `YONEDA2_KEEP_ALL_PHI=1`
+  (keep every level of the chain map in memory).

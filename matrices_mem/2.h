@@ -23,6 +23,21 @@ public:
 	vectors<matrix_index,ring> find(matrix_index n) const{
 		return data[n];
 	}
+
+	//clear the contents, freeing the rows in parallel (for matrices with very many small allocations)
+	void clear_parallel(){
+		#pragma omp parallel for schedule(dynamic,512)
+		for(long i=0; i<(long)data.size(); ++i){
+			vectors<matrix_index,ring> tmp;
+			std::swap(data[i], tmp);
+		}
+		clear();
+	}
+
+	//read-only access to the n-th row without copying it
+	const vectors<matrix_index,ring> &row_ref(matrix_index n) const{
+		return data[n];
+	}
 	
 	//insert a new row
 	void insert(matrix_index i, vectors<matrix_index,ring> const& x){

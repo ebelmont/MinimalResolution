@@ -1,3 +1,4 @@
+#include<algorithm>
 #include "mot_steenrod.h"
 #include <cassert>
 #include <cstdlib>
@@ -234,14 +235,30 @@ void MotSteenrodOp::generate_cofree_coaction(string coaction_filename, string ex
 		          << "did you mix max_deg values between e2p/motTab and this run?\n" << std::flush;
 		std::exit(1);
 	}
-	for(int j=0; j<nums; j++){
-		mStmSt coactor = mStmSt_oper.load(coaction_file);
-		exponentArry eps = load_expArry(expo_file);
-		exponent e = pack(eps);
-		auto n = mon_index[e];
-		//compute the coaction on tau^{-val(e)}x^e
-		auto so = motSteenrod_module_oper.scalor_mult(etaL(tauPoly(-tauVal(mon_array[n]))), algebroid2vectorSt(coactor));
-		this->cofree_coaction->insert(n, so);
+	//Read a chunk of records from the two files (serial: shared stream state), turn each record
+	//into its coaction row in parallel (pure computation), then insert the rows in order.
+	const int CHUNK = 2048;
+	std::vector<mStmSt> coactors;
+	std::vector<exponent> es;
+	std::vector<matrix_index> ns;
+	std::vector<vectors<matrix_index, motSteenrod>> rows_out;
+	for(int j0=0; j0<nums; j0+=CHUNK){
+		int cnt = std::min(CHUNK, nums-j0);
+		coactors.clear(); es.clear(); ns.clear();
+		for(int j=0; j<cnt; j++){
+			coactors.push_back(mStmSt_oper.load(coaction_file));
+			exponentArry eps = load_expArry(expo_file);
+			es.push_back(pack(eps));
+			ns.push_back(mon_index[es.back()]);
+		}
+		rows_out.assign(cnt, vectors<matrix_index, motSteenrod>());
+		#pragma omp parallel for schedule(dynamic,8)
+		for(int j=0; j<cnt; j++){
+			//compute the coaction on tau^{-val(e)}x^e
+			rows_out[j] = motSteenrod_module_oper.scalor_mult(etaL(tauPoly(-tauVal(mon_array[ns[j]]))), algebroid2vectorSt(coactors[j]));
+		}
+		for(int j=0; j<cnt; j++)
+			this->cofree_coaction->insert(ns[j], rows_out[j]);
 	}
       
 	//initialize the degrees

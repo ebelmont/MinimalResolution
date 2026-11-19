@@ -7,12 +7,17 @@
 // Both use cofree_adjoint_row, which constructs a true comodule map.
 // Because phi is a genuine comodule map, no cycle correction is needed.
 
+// Make profile.h count every allocation in the whole program. This must come before
+// anything that (directly or via lift.h) includes profile.h.
+#define PROF_DEFINE_ALLOC
 #include "hopf_algebroid.h"
 #include "mot_steenrod.h"
 #include "matrices_mem.h"
 #include "tao_bockstein.h"
 #include "lift.h"
+#include "profile.h"
 #include <vector>
+#include <thread>
 #include <fstream>
 #include <string>
 #include <stdexcept>
@@ -128,14 +133,37 @@ static std::string fmt(int filt, const TVec &v) {
 
 static bool phi_exists(const std::string &p) { return std::ifstream(p).good(); }
 
+// Writes to a temporary name and renames when complete, so that a run killed in the middle of a
+// save never leaves a truncated file that a later run would take for a valid cached level.
 static void phi_save(const std::string &p, matrix_mem<tauPolySum> &m) {
-    std::fstream f(p, std::ios::out | std::ios::binary);
-    m.save(f);
+    std::string tmp = p + ".tmp";
+    {
+        std::fstream f(tmp, std::ios::out | std::ios::binary);
+        m.save(f);
+    }
+    if (std::rename(tmp.c_str(), p.c_str()) != 0) perror("phi_save: rename");
 }
 
 static void phi_load(const std::string &p, matrix_mem<tauPolySum> &m) {
     std::fstream f(p, std::ios::in | std::ios::binary);
     m.load(f);
+}
+
+// Progress line for profiling: how many rows of a phi matrix are nonzero and how many
+// polynomial terms it holds in total (a proxy for its memory use).
+static void prof_phi_size(const std::string &what, matrix_mem<tauPolySum> &m,
+                          long heap_before = -1) {
+    long retained = (heap_before >= 0) ? prof::live_bytes() - heap_before : 0;
+    if (prof::level() == 0) return;
+    size_t nonzero_rows = 0, terms = 0;
+    for (unsigned i = 0; i < m.rank; ++i) {
+        auto row = m.find((matrix_index)i);
+        if (!row.dataArray.empty()) ++nonzero_rows;
+        terms += row.dataArray.size();
+    }
+    prof_mark(what + ": rows=" + std::to_string(m.rank) + " nonzero_rows="
+              + std::to_string(nonzero_rows) + " terms=" + std::to_string(terms)
+              + (heap_before >= 0 ? " heap_growth_MB=" + std::to_string((long)prof::mb(retained)) : ""));
 }
 
 // ============================================================
@@ -181,12 +209,20 @@ int main(int argc, char **argv) {
     // Motivic dual Steenrod algebra
     matrix_mem<motSteenrod> coa;
     MotSteenrodOp MOP(&coa, max_deg);
-    MOP.init_mon_array(pre + "ex2poly_index");
-    MOP.generate_cofree_coaction(pre + "mot_deltas", pre + "poly_exponents");
+    prof_mark("start");
+    {
+        PROF_SCOPE("init: Steenrod algebra and coaction tables");
+        MOP.init_mon_array(pre + "ex2poly_index");
+        MOP.generate_cofree_coaction(pre + "mot_deltas", pre + "poly_exponents");
+    }
+    prof_mark("Steenrod algebra and coaction tables ready");
 
     // Load gens (cogen j of G_k -> C_k basis index), needed by lift_one_step
     std::vector<std::vector<int>> gens;
-    MOP.load_gens(gens, pre + "gens_data_ctau");
+    {
+        PROF_SCOPE("init: load_gens");
+        MOP.load_gens(gens, pre + "gens_data_ctau");
+    }
     std::cerr << " load_gens ok, sz=" << gens.size() << "\n" << std::flush;
     if ((int)gens.size() < resolution_length + 2) {
         std::cerr << "gens_data_ctau has only " << gens.size() << " entries; "
@@ -196,11 +232,15 @@ int main(int argc, char **argv) {
 
     // Load resolution
     std::vector<ResStep> R(resolution_length + 1);
-    for (int i = 0; i <= resolution_length; ++i) {
-        load_F(pre, i, R[i].F);
-        load_maps(pre, i, R[i].inj, R[i].qut);
-        R[i].Xrank = R[i].inj.rank;
+    {
+        PROF_SCOPE("init: load resolution (mot_gens/mot_maps)");
+        for (int i = 0; i <= resolution_length; ++i) {
+            load_F(pre, i, R[i].F);
+            load_maps(pre, i, R[i].inj, R[i].qut);
+            R[i].Xrank = R[i].inj.rank;
+        }
     }
+    prof_mark("resolution loaded");
     std::cerr << "resolution loaded\n" << std::flush;
 
     if (getenv("TRACE_QUT_SWEEP_LEVEL")) {
@@ -357,10 +397,14 @@ int main(int argc, char **argv) {
     std::ofstream devnull("/dev/null");
     std::cout.rdbuf(devnull.rdbuf());
     motComplex Complex;
-    Complex.load(resolution_length, pre + "mot_gens", pre + "mot_res");
-    auto tables = make_table(Complex);
+    {
+        PROF_SCOPE("init: load Bockstein complex (mot_res)");
+        Complex.load(resolution_length, pre + "mot_gens", pre + "mot_res");
+    }
+    auto tables = [&] { PROF_SCOPE("init: make_table"); return make_table(Complex); }();
     std::vector<cycle_data> cyc(tables.size());
-    make_cycle_tables(tables, cyc);
+    { PROF_SCOPE("init: make_cycle_tables"); make_cycle_tables(tables, cyc); }
+    prof_mark("Bockstein tables loaded");
     std::cout.rdbuf(saved);
     std::cerr << "bockstein tables loaded\n" << std::flush;
 
@@ -598,29 +642,99 @@ int main(int argc, char **argv) {
         }
     };
 
+    // Memory policy.  Computing level k+1 needs only level k, and everything after the
+    // lift (the products) needs only M_beta[s], the small cogenerator-to-cogenerator
+    // matrix built from phi_beta[s].  So by default each M_beta[s] is built as soon as
+    // phi_beta[s] exists and phi_beta[s-1] is freed, keeping at most two full levels in
+    // memory.  The debug checks below (TRACE_SQUARE_CHECK etc.) read arbitrary levels of
+    // phi_beta afterwards, so they -- or YONEDA2_KEEP_ALL_PHI -- keep every level.
+    const bool keep_all_phi =
+        getenv("YONEDA2_KEEP_ALL_PHI") || getenv("TRACE_PHI_AT_POS") ||
+        getenv("TRACE_SQUARE_CHECK") || getenv("TRACE_CHAIN_CHECK") ||
+        getenv("TRACE_PHI_TABLE") || getenv("TRACE_PROD_S");
+    std::vector<matrix_mem<tauPolySum>> M_beta(maxlev + 1);
+    auto finish_level = [&](int lev) {
+        // Called once phi_beta[lev] is complete.
+        { PROF_SCOPE("build_M (one level)"); M_beta[lev] = build_M(lev, bs, R, phi_beta[lev]); }
+        // TMPCENSUS: census of nonzero phi_beta for the first levels, to compare against the
+        // pre-to_del-fix baseline (see debug_notes_archive1.md).
+        if (bs == 1 && lev <= 6) {
+            int total_cog = (int)R[lev].F.generators.rank;
+            int nz_cog = 0;
+            for (int j = 0; j < total_cog; ++j) {
+                auto v = phi_beta[lev].find((matrix_index)R[lev].F.position_of_gens[j]);
+                if (!v.dataArray.empty()) ++nz_cog;
+            }
+            int total_pos = R[lev].F.total_rank;
+            int nz_pos = 0;
+            for (int p = 0; p < total_pos; ++p) {
+                auto v = phi_beta[lev].find((matrix_index)p);
+                if (!v.dataArray.empty()) ++nz_pos;
+            }
+            std::cerr << "TMPCENSUS level k=" << lev << " cogens_nonzero=" << nz_cog
+                      << "/" << total_cog << " ALLPOS_nonzero=" << nz_pos
+                      << "/" << total_pos << "\n";
+        }
+    };
+
+    // Saving a level (about 2 GB at the larger levels) is done by a background thread while the next
+    // level is computed: the saved matrix is only read (by the next lift, build_M) in the meantime.
+    // Only one save is in flight; a level is not freed until its save has finished.
+    // YONEDA2_SYNC_SAVE=1 saves in the foreground instead.
+    std::thread saver;
+    double saver_seconds = 0;
+    const bool sync_save = getenv("YONEDA2_SYNC_SAVE") != nullptr;
+    auto join_saver = [&] { if (saver.joinable()) saver.join(); };
+    auto save_level = [&](const std::string &path, matrix_mem<tauPolySum> &m) {
+        PROF_SCOPE("phi: save level (wait for previous save + start)");
+        join_saver();
+        if (sync_save) { phi_save(path, m); return; }
+        saver = std::thread([path, &m, &saver_seconds] {
+            double t0 = prof::now();
+            phi_save(path, m);
+            saver_seconds += prof::now() - t0;   // only touched by one save at a time
+        });
+    };
+
     // Level 0: every cogenerator of G_0 maps to beta_rep
+    long heap_at_level_start = prof::live_bytes();
     {
         std::string p0 = phi_path(0);
         if (phi_exists(p0)) {
+            PROF_SCOPE("phi: load cached level");
             phi_load(p0, phi_beta[0]);
         } else {
-            lift_first_step_sum(R[0].F, beta_rep_pos, R[bs].F, phi_beta[0], MOP);
+            { PROF_SCOPE("phi: lift_first_step_sum (level 0)");
+              lift_first_step_sum(R[0].F, beta_rep_pos, R[bs].F, phi_beta[0], MOP); }
+            PROF_SCOPE("phi: save level to disk");
             phi_save(p0, phi_beta[0]);
         }
     }
+    prof_phi_size("phi level 0 done", phi_beta[0], heap_at_level_start);
     dump_phi(0);
+    finish_level(0);
 
     // Levels 1..maxlev: chain condition via canonical preimages
     for (int k = 0; k < maxlev; ++k) {
         std::string p = phi_path(k + 1);
+        heap_at_level_start = prof::live_bytes();
+        prof_mark("phi level " + std::to_string(k+1) + " of " + std::to_string(maxlev)
+                  + " starting: |G_k|=" + std::to_string(R[k].F.total_rank)
+                  + " |G_k+1|=" + std::to_string(R[k+1].F.total_rank)
+                  + " |X_k+1|=" + std::to_string(R[k+1].Xrank));
         if (phi_exists(p)) {
+            PROF_SCOPE("phi: load cached level");
             phi_load(p, phi_beta[k+1]);
         } else {
             // Canonical preimages of X_{k+1} generators in G_k (via qut_k singletons)
-            auto inv_result = recover_inv_ind(
-                R[k].qut, R[k].F.total_rank, (unsigned)R[k+1].Xrank);
+            auto inv_result = [&] {
+                PROF_SCOPE("phi: recover_inv_ind");
+                return recover_inv_ind(
+                    R[k].qut, R[k].F.total_rank, (unsigned)R[k+1].Xrank);
+            }();
             auto &inv_ind = inv_result.first;
             auto &inv_tau = inv_result.second;
+            { PROF_SCOPE("phi: lift_one_step_sum (all levels >= 1)");
             lift_one_step_sum(
                 R[k+1].F,            // G_{k+1}
                 (unsigned)R[k+1].Xrank, // |X_{k+1}| -- process ALL of X_{k+1}, not just gens[k+1]
@@ -632,10 +746,20 @@ int main(int argc, char **argv) {
                 R[k+bs+1].F,         // G_{k+bs+1}
                 phi_beta[k+1],       // output phi_{k+1}
                 MOP);
-            phi_save(p, phi_beta[k+1]);
+            }
+            save_level(p, phi_beta[k+1]);
         }
+        prof_phi_size("phi level " + std::to_string(k+1) + " done", phi_beta[k+1], heap_at_level_start);
         dump_phi(k+1);
+        finish_level(k+1);
+        if (!keep_all_phi) { PROF_SCOPE("phi: free previous level"); phi_beta[k].clear_parallel(); }  // level k is no longer needed
+        prof_mark("phi level " + std::to_string(k+1) + " finished (M_beta built"
+                  + std::string(keep_all_phi ? ", all levels kept)" : ", previous level freed)"));
+        prof_report(8);  // costliest steps so far, so a job killed later still leaves data
     }
+    join_saver();
+    prof_mark("background saves finished; total time spent writing levels: " + std::to_string(saver_seconds) + "s");
+    if (!keep_all_phi) phi_beta[maxlev].clear_parallel();
 
     if (getenv("TRACE_PHI_AT_POS")) {
         int lvl = std::atoi(getenv("TRACE_PHI_AT_LVL"));
@@ -804,32 +928,7 @@ int main(int argc, char **argv) {
         if (!found) std::cerr << "==== TRACE_CHAIN_CHECK: no failure found up to level " << checkmax << " ====\n";
     }
 
-    // TMPCENSUS: level-by-level census of nonzero phi_beta, to compare against the
-    // pre-to_del-fix baseline (see debug_notes_archive1.md).
-    if (bs == 1) {
-        for (int k = 0; k <= std::min(maxlev, 6); ++k) {
-            int total_cog = (int)R[k].F.generators.rank;
-            int nz_cog = 0;
-            for (int j = 0; j < total_cog; ++j) {
-                auto v = phi_beta[k].find((matrix_index)R[k].F.position_of_gens[j]);
-                if (!v.dataArray.empty()) ++nz_cog;
-            }
-            int total_pos = R[k].F.total_rank;
-            int nz_pos = 0;
-            for (int p = 0; p < total_pos; ++p) {
-                auto v = phi_beta[k].find((matrix_index)p);
-                if (!v.dataArray.empty()) ++nz_pos;
-            }
-            std::cerr << "TMPCENSUS level k=" << k << " cogens_nonzero=" << nz_cog
-                      << "/" << total_cog << " ALLPOS_nonzero=" << nz_pos
-                      << "/" << total_pos << "\n";
-        }
-    }
-
-    // M_beta[s]: cogenerator-to-cogenerator matrix at level s
-    std::vector<matrix_mem<tauPolySum>> M_beta(maxlev + 1);
-    for (int s = 0; s <= maxlev; ++s)
-        M_beta[s] = build_M(s, bs, R, phi_beta[s]);
+    prof_mark("all levels of M_beta ready");
 
     if (getenv("TRACE_PHI_TABLE")) {
         int maxdeg_table = std::atoi(getenv("TRACE_PHI_TABLE"));
@@ -899,6 +998,7 @@ int main(int argc, char **argv) {
     };
 
     // ---- Output ---------------------------------------------------------------
+    PROF_SCOPE("output: products");
     if (argc == 7) {
         int as = std::atoi(argv[3]), aa = std::atoi(argv[4]);
         if (as < 0 || as > maxlev) {
